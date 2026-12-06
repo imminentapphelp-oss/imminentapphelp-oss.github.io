@@ -98,6 +98,8 @@ if ("serviceWorker" in navigator) {
   const end = parseDate(params.get("end"));
   const duration = end && end.date > start.date ? end.date - start.date : null;
   const repeat = /^([DWMY])(\d{1,3})$/.exec(params.get("r") || "");
+  // Which days, and when it stops (custom repeats, 1.5): see ics.js.
+  const details = repeat ? imminentRepeatDetails(params.get("rd")) : null;
   const countsUp = params.get("up") === "1";
   const colors = (params.get("c") || "").split(",").filter(h => /^[0-9A-Fa-f]{6}$/.test(h));
 
@@ -176,8 +178,69 @@ if ("serviceWorker" in navigator) {
     return new Date(target.getTime() + (duration || 3600 * 1000));
   }
 
+  // Custom repeats: whether a day (at the start's time) is one of its times.
+  function matchesKind(date, day) {
+    const weekday = date.getDay() + 1;
+    if (day === "D") return true;
+    if (day === "W") return weekday >= 2 && weekday <= 6;
+    if (day === "E") return weekday === 1 || weekday === 7;
+    return weekday === +day;
+  }
+  function matchesPosition(date, position) {
+    if (!matchesKind(date, position.day)) return false;
+    const year = date.getFullYear(), month = date.getMonth();
+    let before = 0, after = 0;
+    const last = new Date(year, month + 1, 0).getDate();
+    for (let day = 1; day <= last; day++) {
+      if (day === date.getDate() || !matchesKind(new Date(year, month, day), position.day)) continue;
+      if (day < date.getDate()) before++; else after++;
+    }
+    return position.ordinal === -1 ? after === 0 : before + 1 === position.ordinal;
+  }
+  function isOccurrence(date) {
+    const first = start.date, n = +repeat[2];
+    const days = dayDiff(first, date);
+    if (days < 0) return false;
+    const months = (date.getFullYear() - first.getFullYear()) * 12 + date.getMonth() - first.getMonth();
+    const lastDay = new Date(date.getFullYear(), date.getMonth() + 1, 0).getDate();
+    const sameDay = date.getDate() === Math.min(first.getDate(), lastDay);
+    switch (repeat[1]) {
+      case "D": return days % n === 0;
+      case "W": {
+        const weekStart = new Date(first.getFullYear(), first.getMonth(), first.getDate() - first.getDay());
+        if (Math.floor(dayDiff(weekStart, date) / 7) % n !== 0) return false;
+        const weekdays = details.w.length ? details.w : [first.getDay() + 1];
+        return weekdays.includes(date.getDay() + 1);
+      }
+      case "M":
+        if (months % n !== 0) return false;
+        if (details.p) return matchesPosition(date, details.p);
+        if (details.d.length) return details.d.includes(date.getDate());
+        return sameDay;
+      case "Y": {
+        if ((date.getFullYear() - first.getFullYear()) % n !== 0) return false;
+        const inMonths = details.m.length ? details.m : [first.getMonth() + 1];
+        if (!inMonths.includes(date.getMonth() + 1)) return false;
+        if (details.p) return matchesPosition(date, details.p);
+        if (details.d.length) return details.d.includes(date.getDate());
+        return date.getMonth() !== first.getMonth() || sameDay;
+      }
+    }
+    return false;
+  }
+
   function currentTarget(now) {
     if (!repeat || countsUp) return start.date;
+    if (details) {
+      // Day by day from the first time, for up to about ten years.
+      for (let i = 0; i < 3700; i++) {
+        const day = new Date(start.date.getFullYear(), start.date.getMonth(), start.date.getDate() + i,
+                             start.date.getHours(), start.date.getMinutes());
+        if (details.e && dayDiff(details.e, day) > 0) break;
+        if (isOccurrence(day) && finishOf(day) > now) return day;
+      }
+      return start.date;
+    }
     let target = start.date;
     for (let n = 1; finishOf(target) <= now && n < 5000; n++) target = step(start.date, n);
     return target;
@@ -241,6 +304,14 @@ if ("serviceWorker" in navigator) {
       const names = { D: ["day", "days"], W: ["week", "weeks"], M: ["month", "months"], Y: ["year", "years"] };
       const n = +repeat[2];
       text += " · every " + (n === 1 ? names[repeat[1]][0] : n + " " + names[repeat[1]][1]);
+      if (details) {
+        const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const ordinals = { 1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth", "-1": "last" };
+        const kinds = { D: "day", W: "weekday", E: "weekend day" };
+        if (details.w.length) text += " on " + details.w.map(d => dayNames[d - 1]).join(", ");
+        if (details.p) text += " on the " + ordinals[details.p.ordinal] + " " + (kinds[details.p.day] || dayNames[+details.p.day - 1]);
+        if (details.e) text += " · until " + details.e.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+      }
     }
     return text;
   }
@@ -268,6 +339,10 @@ if ("serviceWorker" in navigator) {
       fields.end = utc(finishOf(target));
     }
     if (repeat) fields.r = repeat[1] + repeat[2];
+    if (details) {
+      // Calendars work out the days from the rule; start them at this time's own date.
+      fields.rd = params.get("rd");
+    }
     return fields;
   }
 
