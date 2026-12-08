@@ -101,6 +101,9 @@ if ("serviceWorker" in navigator) {
   // Which days, and when it stops (custom repeats, 1.5): see ics.js.
   const details = repeat ? imminentRepeatDetails(params.get("rd")) : null;
   const countsUp = params.get("up") === "1";
+  // Selected days of the week to count (1.7): e.g. "2,3,4,5,6" for Mon–Fri workdays.
+  const countedWeekdays = [...new Set((params.get("cw") || "").split(",").map(Number).filter(n => Number.isInteger(n) && n >= 1 && n <= 7))].sort((a, b) => a - b);
+  const customDayCount = countedWeekdays.length > 0 && countedWeekdays.length < 7;
   const colors = (params.get("c") || "").split(",").filter(h => /^[0-9A-Fa-f]{6}$/.test(h));
 
   document.getElementById("title").textContent = title;
@@ -223,7 +226,7 @@ if ("serviceWorker" in navigator) {
         if (!inMonths.includes(date.getMonth() + 1)) return false;
         if (details.p) return matchesPosition(date, details.p);
         if (details.d.length) return details.d.includes(date.getDate());
-        return date.getMonth() !== first.getMonth() || sameDay;
+        return sameDay;
       }
     }
     return false;
@@ -233,13 +236,17 @@ if ("serviceWorker" in navigator) {
     if (!repeat || countsUp) return start.date;
     if (details) {
       // Day by day from the first time, for up to about ten years.
+      let last = start.date;
       for (let i = 0; i < 3700; i++) {
         const day = new Date(start.date.getFullYear(), start.date.getMonth(), start.date.getDate() + i,
                              start.date.getHours(), start.date.getMinutes());
         if (details.e && dayDiff(details.e, day) > 0) break;
-        if (isOccurrence(day) && finishOf(day) > now) return day;
+        if (isOccurrence(day)) {
+          last = day;
+          if (finishOf(day) > now) return day;
+        }
       }
-      return start.date;
+      return last;
     }
     let target = start.date;
     for (let n = 1; finishOf(target) <= now && n < 5000; n++) target = step(start.date, n);
@@ -259,11 +266,45 @@ if ("serviceWorker" in navigator) {
 
   function plural(n, one, many) { return n === 1 ? one : many; }
 
+  function countedDays(from, to) {
+    const total = dayDiff(from, to);
+    if (total <= 0) return 0;
+    if (!customDayCount) return total;
+    const set = new Set(countedWeekdays);
+    const fullWeeks = Math.floor(total / 7), rem = total % 7;
+    let count = fullWeeks * countedWeekdays.length;
+    const startWeekday = new Date(from.getFullYear(), from.getMonth(), from.getDate()).getDay() + 1;
+    for (let offset = 1; offset <= rem; offset++) {
+      if (set.has((startWeekday - 1 + offset) % 7 + 1)) count++;
+    }
+    return count;
+  }
+
+  function countedUnit(n, since) {
+    const suffix = since ? " since" : "";
+    const key = countedWeekdays.join(",");
+    if (key === "2,3,4,5,6") return plural(n, "workday", "workdays") + suffix;
+    if (key === "1,7") return plural(n, "weekend day", "weekend days") + suffix;
+    const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const word = plural(n, "day", "days");
+    if (countedWeekdays.length >= 3 && countedWeekdays[countedWeekdays.length - 1] - countedWeekdays[0] === countedWeekdays.length - 1) {
+      return names[countedWeekdays[0] - 1] + "–" + names[countedWeekdays[countedWeekdays.length - 1] - 1] + " " + word + suffix;
+    }
+    if (countedWeekdays.length <= 2) {
+      return countedWeekdays.map(d => names[d - 1]).join(", ") + " " + word + suffix;
+    }
+    return plural(n, "selected day", "selected days") + suffix;
+  }
+
   function display(now) {
     const target = currentTarget(now);
     if (countsUp && target <= now) {
       const days = dayDiff(target, now);
       if (days === 0) return ["Today", "day one 🎉"];
+      if (customDayCount) {
+        const counted = countedDays(target, now);
+        return [counted.toLocaleString(), countedUnit(counted, true)];
+      }
       if (days < 365) return [String(days), plural(days, "day since", "days since")];
       let years = now.getFullYear() - target.getFullYear(), months = now.getMonth() - target.getMonth();
       if (now.getDate() < target.getDate()) months -= 1;
@@ -285,6 +326,11 @@ if ("serviceWorker" in navigator) {
     }
     const seconds = Math.floor((target - now) / 1000);
     if (seconds < 86400) return [clock(seconds), "hrs  min  sec"];
+    if (customDayCount) {
+      const counted = countedDays(now, target);
+      const unit = countedUnit(counted, false);
+      return [counted.toLocaleString(), counted === 0 ? unit + " left" : unit];
+    }
     if (seconds < 7 * 86400) {
       const d = Math.floor(seconds / 86400), h = Math.floor(seconds % 86400 / 3600);
       return [d + "d " + h + "h", plural(d, "day", "days") + ", " + plural(h, "hr", "hrs")];
@@ -306,10 +352,13 @@ if ("serviceWorker" in navigator) {
       text += " · every " + (n === 1 ? names[repeat[1]][0] : n + " " + names[repeat[1]][1]);
       if (details) {
         const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        const monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
         const ordinals = { 1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth", "-1": "last" };
         const kinds = { D: "day", W: "weekday", E: "weekend day" };
         if (details.w.length) text += " on " + details.w.map(d => dayNames[d - 1]).join(", ");
+        if (details.m.length) text += " in " + details.m.map(m => monthNames[m - 1]).join(", ");
         if (details.p) text += " on the " + ordinals[details.p.ordinal] + " " + (kinds[details.p.day] || dayNames[+details.p.day - 1]);
+        else if (details.d.length) text += " on day " + details.d.join(", ");
         if (details.e) text += " · until " + details.e.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
       }
     }
